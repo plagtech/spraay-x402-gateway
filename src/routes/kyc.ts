@@ -96,8 +96,13 @@ const ORACLE_ABI = [
   "function name() external pure returns (string)",
 ];
 
+// Note: Chainalysis stopped updating its public on-chain oracle contracts in March 2026.
+// Set SANCTIONS_API_URL=https://eaglevirtual.com (optional SANCTIONS_API_KEY) to switch
+// POST /api/v1/kyc/verify to live 10-list HTTP screening without changing the response shape.
 const ORACLE_NAME = "Chainalysis sanctions oracle";
 const SANCTIONS_LIST_SOURCE = "OFAC SDN (US Treasury)";
+const SANCTIONS_API_URL = (process.env.SANCTIONS_API_URL || "").trim().replace(/\/+$/, "");
+const SANCTIONS_API_KEY = (process.env.SANCTIONS_API_KEY || "").trim();
 
 // ── Helpers ─────────────────────────────────────────────────
 
@@ -120,6 +125,59 @@ function genId(): string {
  * Check whether an address appears on the Chainalysis sanctions oracle
  * on a given chain. Returns the boolean plus context for the response.
  */
+/**
+ * Optional HTTP screening via Eagle Virtual OpenAPI 2.0.0 (`?only=sanctions`).
+ * Works keyless or with an optional server-side Bearer key; fails closed on incomplete data.
+ */
+export async function screenAddressViaApi(
+  address: string,
+  baseUrl = SANCTIONS_API_URL || "https://eaglevirtual.com",
+  apiKey = SANCTIONS_API_KEY
+): Promise<{
+  isSanctioned: boolean;
+  listedBy: string[];
+  sourceName: string;
+  endpoint: string;
+  durationMs: number;
+}> {
+  const origin = baseUrl.trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(origin)) {
+    throw new Error("Invalid SANCTIONS_API_URL");
+  }
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const endpoint = `${origin}/v1/check/${encodeURIComponent(address.toLowerCase())}?only=sanctions`;
+  const start = Date.now();
+  const resp = await fetch(endpoint, { headers, signal: AbortSignal.timeout(8_000) });
+  if (!resp.ok) {
+    throw new Error(`Sanctions API HTTP ${resp.status}`);
+  }
+  const body: unknown = await resp.json();
+  const sanctions = body && typeof body === "object" && !Array.isArray(body)
+    ? (body as Record<string, unknown>).sanctions
+    : null;
+  if (!sanctions || typeof sanctions !== "object" || Array.isArray(sanctions)) {
+    throw new Error("Missing sanctions object in API response");
+  }
+  const { complete, status, listed_by } = sanctions as Record<string, unknown>;
+  if (complete !== true) {
+    throw new Error("Sanctions API lists read was incomplete");
+  }
+  if (status !== "SANCTIONED" && status !== "NONE" && status !== "UNSANCTIONED") {
+    throw new Error("Unexpected sanctions status from API");
+  }
+  const listedBy = Array.isArray(listed_by)
+    ? listed_by.filter((x): x is string => typeof x === "string")
+    : [];
+  return {
+    isSanctioned: status === "SANCTIONED",
+    listedBy,
+    sourceName: "Eagle Virtual sanctions API",
+    endpoint,
+    durationMs: Date.now() - start,
+  };
+}
+
 async function screenAddress(address: string, chain: string): Promise<{
   isSanctioned: boolean;
   oracleAddress: string;
@@ -173,7 +231,17 @@ export async function kycVerifyHandler(req: Request, res: Response) {
     // ── Run the on-chain screening ────────────────────────────
     let screen;
     try {
-      screen = await screenAddress(address, resolvedChain);
+      if (SANCTIONS_API_URL) {
+        const apiRes = await screenAddressViaApi(address);
+        screen = {
+          isSanctioned: apiRes.isSanctioned,
+          oracleAddress: apiRes.endpoint,
+          rpcUrl: SANCTIONS_API_URL,
+          durationMs: apiRes.durationMs,
+        };
+      } else {
+        screen = await screenAddress(address, resolvedChain);
+      }
     } catch (rpcErr: any) {
       console.error("[kyc/verify] oracle call failed:", rpcErr?.message || rpcErr);
       return res.status(502).json({
@@ -228,25 +296,29 @@ export async function kycVerifyHandler(req: Request, res: Response) {
       checks,
       result: {
         isSanctioned: screen.isSanctioned,
-        listSource: SANCTIONS_LIST_SOURCE,
+        listSource: SANCTIONS_API_URL ? "10 official government sanctions lists (Eagle Virtual)" : SANCTIONS_LIST_SOURCE,
         oracle: {
-          name: ORACLE_NAME,
+          name: SANCTIONS_API_URL ? "Eagle Virtual sanctions API" : ORACLE_NAME,
           contract: screen.oracleAddress,
           chain: resolvedChain,
         },
         latencyMs: screen.durationMs,
       },
       scope: {
-        included: ["OFAC SDN sanctions list (on-chain)"],
+        included: SANCTIONS_API_URL
+          ? ["10 official government sanctions lists (HTTP API)"]
+          : ["OFAC SDN sanctions list (on-chain)"],
         excluded: [
           "Identity / document verification",
           "Liveness check",
           "PEP screening",
           "Adverse media",
-          "EU / UN / UK sanctions lists",
+          ...(SANCTIONS_API_URL ? [] : ["EU / UN / UK sanctions lists"]),
           "Behavioral / address-cluster risk",
         ],
-        note: "This endpoint only screens against the Chainalysis Sanctions Oracle (OFAC SDN). For full KYC, layer in a dedicated provider (Persona, Sumsub, Chainalysis Address Screening).",
+        note: SANCTIONS_API_URL
+          ? "This endpoint only screens against government sanctions lists via the configured SANCTIONS_API_URL. For full KYC, layer in a dedicated provider."
+          : "This endpoint only screens against the Chainalysis Sanctions Oracle (OFAC SDN). Note: Chainalysis stopped updating that on-chain contract in March 2026.",
       },
       createdAt: record.createdAt,
       completedAt: record.completedAt,
